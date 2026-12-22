@@ -1,0 +1,6 @@
+{
+  "name": "PackAPK",
+  "description": "Turn any React, Vite, TypeScript, or HTML web app into a signed, installable Android APK directly in your browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

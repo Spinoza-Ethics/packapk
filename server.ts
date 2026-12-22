@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,12 +8,18 @@ import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
 import {
   extractFilesFromUploads,
+  getMimeType,
   inspectProject,
   type ProjectInspection,
+  type VirtualFile,
 } from './server/apk/bundler.js';
 import { buildApkPackage, type BuildResult } from './server/apk/builder.js';
+import { BuildError, toBuildError, type BuildStage } from './server/apk/errors.js';
 
 const PORT = Number(process.env.PORT) || 3000;
+const BUILD_TIMEOUT_MS = Number(process.env.PACKAPK_BUILD_TIMEOUT_MS) || 8 * 60 * 1000;
+const MAX_CONCURRENT_BUILDS = Math.max(1, Number(process.env.PACKAPK_MAX_CONCURRENT_BUILDS) || 2);
+const MAX_STORED_BUILDS = 25;
 const app = express();
 
 app.set('trust proxy', 1);
@@ -23,7 +30,7 @@ const BUILDS_DIR = path.join(os.tmpdir(), 'packapk-builds');
 fs.mkdirSync(BUILDS_DIR, { recursive: true });
 
 const INDEX_FILE = path.join(BUILDS_DIR, 'index.json');
-type StoredBuildMeta = Omit<BuildResult, 'apkBuffer' | 'sourceZipBuffer' | 'previewHtml'>;
+type StoredBuildMeta = Omit<BuildResult, 'apkBuffer' | 'sourceZipBuffer' | 'previewHtml' | 'assets'>;
 
 const buildsMap = new Map<string, StoredBuildMeta>();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -47,23 +54,121 @@ function persistBuildIndex() {
     const list = Array.from(buildsMap.values()).sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt),
     );
-    fs.writeFileSync(INDEX_FILE, JSON.stringify(list, null, 2), 'utf8');
+    const tmp = `${INDEX_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
+    fs.renameSync(tmp, INDEX_FILE);
   } catch {
     // ignore disk errors
   }
 }
 
+function removeBuildFiles(id: string) {
+  for (const suffix of ['.apk', '-source.zip', '-preview.html']) {
+    const p = path.resolve(BUILDS_DIR, `${id}${suffix}`);
+    if (p.startsWith(BUILDS_DIR + path.sep)) fs.rmSync(p, { force: true });
+  }
+  const www = path.resolve(BUILDS_DIR, `${id}-www`);
+  if (www.startsWith(BUILDS_DIR + path.sep)) fs.rmSync(www, { recursive: true, force: true });
+}
+
 loadStoredBuilds();
 
-// Keep memory uploads bounded (60 MB max total payload, max 500 multipart parts)
+// Memory uploads bounded: 120 MB per file (a zipped project), up to 5000 parts for raw folder uploads
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 50 * 1024 * 1024,
-    files: 500,
-    fieldSize: 2 * 1024 * 1024,
+    fileSize: 120 * 1024 * 1024,
+    files: 5000,
+    fieldSize: 4 * 1024 * 1024,
+    parts: 5100,
   },
 });
+
+// ---------------- upload cache (inspect once, build without re-uploading) ----------------
+
+interface CachedUpload {
+  files: VirtualFile[];
+  projectRoot: string;
+  label: string;
+  bytes: number;
+  expiresAt: number;
+}
+const UPLOAD_TTL_MS = 30 * 60 * 1000;
+const MAX_CACHED_UPLOAD_BYTES = 400 * 1024 * 1024;
+const uploadCache = new Map<string, CachedUpload>();
+
+function pruneUploads() {
+  const now = Date.now();
+  for (const [id, u] of uploadCache) if (u.expiresAt < now) uploadCache.delete(id);
+  let total = Array.from(uploadCache.values()).reduce((a, u) => a + u.bytes, 0);
+  for (const [id, u] of uploadCache) {
+    if (total <= MAX_CACHED_UPLOAD_BYTES) break;
+    uploadCache.delete(id);
+    total -= u.bytes;
+  }
+}
+setInterval(pruneUploads, 60_000).unref();
+
+function cacheUpload(files: VirtualFile[], projectRoot: string, label: string): string {
+  const id = crypto.randomUUID();
+  uploadCache.set(id, {
+    files,
+    projectRoot,
+    label,
+    bytes: files.reduce((a, f) => a + f.data.length, 0),
+    expiresAt: Date.now() + UPLOAD_TTL_MS,
+  });
+  pruneUploads();
+  return id;
+}
+
+// ---------------- build queue ----------------
+
+let runningBuilds = 0;
+const buildQueue: Array<() => void> = [];
+
+async function withBuildSlot<T>(onQueued: (position: number) => void, fn: () => Promise<T>): Promise<T> {
+  if (runningBuilds >= MAX_CONCURRENT_BUILDS) {
+    onQueued(buildQueue.length + 1);
+    await new Promise<void>((resolve) => buildQueue.push(resolve));
+  }
+  runningBuilds++;
+  try {
+    return await fn();
+  } finally {
+    runningBuilds--;
+    buildQueue.shift()?.();
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () =>
+        reject(
+          new BuildError('bundle', 'TIMEOUT', `The build took longer than ${Math.round(ms / 60000)} minutes and was stopped.`, {
+            hint: 'Very large projects or dependency trees can exceed the limit. Try removing unused packages.',
+          }),
+        ),
+      ms,
+    );
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
+function errorPayload(err: unknown, stage: BuildStage) {
+  const be = toBuildError(err, stage);
+  return be.toJSON();
+}
 
 // Built-in lightweight starter templates users can build immediately with one click
 const STARTER_TEMPLATES: Record<
@@ -196,14 +301,18 @@ export default function App() {
   },
 };
 
-function parseRelativePaths(raw: unknown): string[] {
+function parseJsonArray(raw: unknown): unknown[] {
   if (typeof raw !== 'string') return [];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map((x) => String(x)) : [];
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
+}
+
+function parseRelativePaths(raw: unknown): string[] {
+  return parseJsonArray(raw).map((x) => String(x));
 }
 
 function getBaseUrl(req: express.Request): string {
@@ -211,28 +320,40 @@ function getBaseUrl(req: express.Request): string {
   if (configured && configured.startsWith('http')) {
     return configured.replace(/\/+$/, '');
   }
-  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-  const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || `localhost:${PORT}`;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
   return `${proto}://${host}`;
 }
 
-app.post('/api/inspect', upload.array('files', 500), async (req, res) => {
+async function readUploadedProject(req: express.Request, uploaded: Express.Multer.File[]) {
+  const relativePaths = parseRelativePaths(req.body?.relativePaths);
+  const lastModified = parseJsonArray(req.body?.lastModified).map((x) => Number(x) || undefined);
+  const virtualInputs = uploaded.map((f, idx) => ({
+    originalname: f.originalname,
+    buffer: f.buffer,
+    relativePath: relativePaths[idx] || f.originalname,
+    lastModified: lastModified[idx],
+  }));
+  const { files, projectRoot } = await extractFilesFromUploads(virtualInputs);
+  const labelSource =
+    typeof req.body?.label === 'string' && req.body.label
+      ? req.body.label
+      : uploaded.length === 1
+        ? uploaded[0].originalname
+        : relativePaths[0]?.split('/')[0] || 'web-app';
+  const label = projectRoot ? projectRoot.split('/').pop()! : labelSource;
+  return { files, projectRoot, label };
+}
+
+app.post('/api/inspect', upload.array('files', 5000), async (req, res) => {
   try {
     const uploaded = (req.files as Express.Multer.File[]) || [];
-    const relativePaths = parseRelativePaths(req.body?.relativePaths);
-    const virtualInputs = uploaded.map((f, idx) => ({
-      originalname: f.originalname,
-      buffer: f.buffer,
-      relativePath: relativePaths[idx] || f.originalname,
-    }));
-
-    const files = await extractFilesFromUploads(virtualInputs);
-    const label = uploaded.length === 1 ? uploaded[0].originalname : relativePaths[0]?.split('/')[0] || 'web-app';
-    const inspection: ProjectInspection = inspectProject(files, label);
-    res.json({ inspection });
+    const { files, projectRoot, label } = await readUploadedProject(req, uploaded);
+    const inspection: ProjectInspection = inspectProject(files, label, projectRoot);
+    const uploadId = cacheUpload(files, projectRoot, label);
+    res.json({ inspection, uploadId });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to inspect project.';
-    res.status(400).json({ error: message });
+    res.status(400).json(errorPayload(err, 'inspect'));
   }
 });
 
@@ -252,123 +373,179 @@ app.get('/api/templates/:templateId', (req, res) => {
   });
 });
 
+async function saveBuildArtifacts(buildResult: BuildResult) {
+  const apkPath = path.resolve(BUILDS_DIR, `${buildResult.id}.apk`);
+  const srcPath = path.resolve(BUILDS_DIR, `${buildResult.id}-source.zip`);
+  const previewPath = path.resolve(BUILDS_DIR, `${buildResult.id}-preview.html`);
+  const wwwDir = path.resolve(BUILDS_DIR, `${buildResult.id}-www`);
+  for (const p of [apkPath, srcPath, previewPath, wwwDir]) {
+    if (!p.startsWith(BUILDS_DIR + path.sep)) throw new Error('Invalid build storage path.');
+  }
+  await fs.promises.writeFile(apkPath, buildResult.apkBuffer);
+  await fs.promises.writeFile(srcPath, buildResult.sourceZipBuffer);
+  await fs.promises.writeFile(previewPath, buildResult.previewHtml, 'utf8');
+  // Keep the real web assets so the live preview loads images/fonts exactly like the APK
+  for (const asset of buildResult.assets) {
+    const dest = path.resolve(wwwDir, asset.zipPath);
+    if (!dest.startsWith(wwwDir + path.sep)) continue;
+    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+    await fs.promises.writeFile(dest, asset.zipPath === 'index.html' ? Buffer.from(buildResult.previewHtml, 'utf8') : asset.data);
+  }
+
+  const { apkBuffer: _a, sourceZipBuffer: _s, previewHtml: _p, assets: _w, ...meta } = buildResult;
+  void _a;
+  void _s;
+  void _p;
+  void _w;
+  buildsMap.set(buildResult.id, meta);
+
+  const ordered = Array.from(buildsMap.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  for (const old of ordered.slice(MAX_STORED_BUILDS)) {
+    buildsMap.delete(old.id);
+    removeBuildFiles(old.id);
+  }
+  persistBuildIndex();
+  return meta;
+}
+
+async function buildResponse(req: express.Request, meta: StoredBuildMeta) {
+  const downloadUrl = `${getBaseUrl(req)}/api/builds/${meta.id}/download`;
+  const qrDataUrl = await QRCode.toDataURL(downloadUrl, {
+    margin: 1,
+    width: 240,
+    color: { dark: '#0f172a', light: '#ffffff' },
+  });
+  const hasWww = fs.existsSync(path.join(BUILDS_DIR, `${meta.id}-www`, 'index.html'));
+  return {
+    build: meta,
+    downloadPath: `/api/builds/${meta.id}/download`,
+    sourceDownloadPath: `/api/builds/${meta.id}/source`,
+    previewPath: hasWww ? `/api/builds/${meta.id}/www/index.html` : `/api/builds/${meta.id}/preview`,
+    downloadUrl,
+    qrDataUrl,
+  };
+}
+
 app.post(
   '/api/build',
   upload.fields([
-    { name: 'files', maxCount: 500 },
+    { name: 'files', maxCount: 5000 },
     { name: 'icon', maxCount: 1 },
   ]),
   async (req, res) => {
+    const wantsStream = String(req.headers.accept || '').includes('application/x-ndjson');
+    let stage: BuildStage = 'upload';
+    let heartbeat: NodeJS.Timeout | null = null;
+    const send = (obj: Record<string, unknown>) => {
+      if (wantsStream && !res.writableEnded) res.write(JSON.stringify(obj) + '\n');
+    };
+    if (wantsStream) {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+      // Keep proxies from closing an idle connection during long npm installs
+      heartbeat = setInterval(() => send({ type: 'ping' }), 10_000);
+    }
+    const progress = (s: BuildStage, message: string) => {
+      stage = s;
+      send({ type: 'progress', stage: s, message });
+    };
+
     try {
       const filesMap = (req.files as Record<string, Express.Multer.File[]>) || {};
       const uploaded = filesMap.files || [];
       const iconFile = filesMap.icon?.[0] || null;
       const templateId = typeof req.body?.templateId === 'string' ? req.body.templateId : '';
+      const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
 
-      let virtualFiles;
+      let virtualFiles: VirtualFile[];
       let label = 'web-app';
+      let projectRoot = '';
 
+      progress('upload', 'Reading project files');
       if (uploaded.length > 0) {
-        const relativePaths = parseRelativePaths(req.body?.relativePaths);
-        const virtualInputs = uploaded.map((f, idx) => ({
-          originalname: f.originalname,
-          buffer: f.buffer,
-          relativePath: relativePaths[idx] || f.originalname,
-        }));
-        virtualFiles = await extractFilesFromUploads(virtualInputs);
-        label = uploaded.length === 1 ? uploaded[0].originalname : relativePaths[0]?.split('/')[0] || 'web-app';
+        const read = await readUploadedProject(req, uploaded);
+        virtualFiles = read.files;
+        label = read.label;
+        projectRoot = read.projectRoot;
+      } else if (uploadId && uploadCache.has(uploadId)) {
+        const cached = uploadCache.get(uploadId)!;
+        cached.expiresAt = Date.now() + UPLOAD_TTL_MS;
+        virtualFiles = cached.files;
+        label = cached.label;
+        projectRoot = cached.projectRoot;
       } else if (templateId && STARTER_TEMPLATES[templateId]) {
         const tpl = STARTER_TEMPLATES[templateId];
         virtualFiles = tpl.files.map((f) => ({ path: f.path, data: Buffer.from(f.content, 'utf8') }));
         label = tpl.name;
+      } else if (uploadId) {
+        throw new BuildError('upload', 'NO_FILES', 'Your upload expired on the server.', {
+          hint: 'UPLOAD_EXPIRED',
+        });
       } else {
-        res.status(400).json({ error: 'Please upload a project zip, folder, or file first.' });
-        return;
+        throw new BuildError('upload', 'NO_FILES', 'Please upload a project zip, folder, or file first.');
       }
 
-      const inspection = inspectProject(virtualFiles, label);
+      progress('inspect', 'Inspecting project');
+      const inspection = inspectProject(virtualFiles, label, projectRoot);
 
       let parsedPerms: string[] = ['android.permission.INTERNET'];
       if (typeof req.body?.permissions === 'string') {
-        try {
-          const arr = JSON.parse(req.body.permissions);
-          if (Array.isArray(arr)) parsedPerms = arr.map((x) => String(x));
-        } catch {
-          // keep default
-        }
+        const arr = parseJsonArray(req.body.permissions);
+        if (arr.length) parsedPerms = arr.map((x) => String(x));
       }
 
-      const buildResult = await buildApkPackage(virtualFiles, inspection, {
-        appName: String(req.body?.appName || inspection.suggestedAppName),
-        packageName: String(req.body?.packageName || inspection.suggestedPackageId),
-        versionName: String(req.body?.versionName || inspection.suggestedVersion),
-        versionCode: Number(req.body?.versionCode || 1),
-        minSdkVersion: Number(req.body?.minSdkVersion || 24),
-        targetSdkVersion: Number(req.body?.targetSdkVersion || 34),
-        orientation: (req.body?.orientation as 'unspecified' | 'portrait' | 'landscape') || 'unspecified',
-        fullscreen: req.body?.fullscreen === 'true',
-        usesCleartextTraffic: req.body?.usesCleartextTraffic !== 'false',
-        themeColor: String(req.body?.themeColor || '#15803d'),
-        backgroundColor: String(req.body?.backgroundColor || '#ffffff'),
-        permissions: parsedPerms,
-        customIconPng: iconFile ? iconFile.buffer : null,
-      });
-
-      // Persist APK, source zip, and preview HTML on disk
-      const apkPath = path.resolve(BUILDS_DIR, `${buildResult.id}.apk`);
-      const srcPath = path.resolve(BUILDS_DIR, `${buildResult.id}-source.zip`);
-      const previewPath = path.resolve(BUILDS_DIR, `${buildResult.id}-preview.html`);
-
-      if (
-        !apkPath.startsWith(BUILDS_DIR + path.sep) ||
-        !srcPath.startsWith(BUILDS_DIR + path.sep) ||
-        !previewPath.startsWith(BUILDS_DIR + path.sep)
-      ) {
-        throw new Error('Invalid build storage path.');
-      }
-
-      fs.writeFileSync(apkPath, buildResult.apkBuffer);
-      fs.writeFileSync(srcPath, buildResult.sourceZipBuffer);
-      fs.writeFileSync(previewPath, buildResult.previewHtml, 'utf8');
-
-      const { apkBuffer: _a, sourceZipBuffer: _s, previewHtml: _p, ...meta } = buildResult;
-      void _a;
-      void _s;
-      void _p;
-      buildsMap.set(buildResult.id, meta);
-
-      // Keep at most 25 recent builds on disk
-      const ordered = Array.from(buildsMap.values()).sort((a, b) =>
-        b.createdAt.localeCompare(a.createdAt),
+      const buildResult = await withBuildSlot(
+        (pos) => progress('inspect', `Waiting for a free build slot (#${pos} in line)`),
+        () =>
+          withTimeout(
+            buildApkPackage(
+              virtualFiles,
+              inspection,
+              {
+                appName: String(req.body?.appName || inspection.suggestedAppName),
+                packageName: String(req.body?.packageName || inspection.suggestedPackageId),
+                versionName: String(req.body?.versionName || inspection.suggestedVersion),
+                versionCode: Number(req.body?.versionCode || 1),
+                minSdkVersion: Number(req.body?.minSdkVersion || 24),
+                targetSdkVersion: Number(req.body?.targetSdkVersion || 34),
+                orientation: (req.body?.orientation as 'unspecified' | 'portrait' | 'landscape') || 'unspecified',
+                fullscreen: req.body?.fullscreen === 'true',
+                usesCleartextTraffic: req.body?.usesCleartextTraffic !== 'false',
+                themeColor: String(req.body?.themeColor || '#15803d'),
+                backgroundColor: String(req.body?.backgroundColor || '#ffffff'),
+                permissions: parsedPerms,
+                customIconPng: iconFile ? iconFile.buffer : null,
+              },
+              progress,
+            ),
+            BUILD_TIMEOUT_MS,
+          ),
       );
-      for (const old of ordered.slice(25)) {
-        buildsMap.delete(old.id);
-        for (const suffix of ['.apk', '-source.zip', '-preview.html']) {
-          const p = path.join(BUILDS_DIR, `${old.id}${suffix}`);
-          if (fs.existsSync(p)) fs.unlinkSync(p);
-        }
+
+      progress('package', 'Saving build');
+      const meta = await saveBuildArtifacts(buildResult);
+      const payload = await buildResponse(req, meta);
+      if (wantsStream) {
+        send({ type: 'result', ...payload });
+        res.end();
+      } else {
+        res.json(payload);
       }
-      persistBuildIndex();
-
-      const downloadUrl = `${getBaseUrl(req)}/api/builds/${buildResult.id}/download`;
-      const qrDataUrl = await QRCode.toDataURL(downloadUrl, {
-        margin: 1,
-        width: 240,
-        color: { dark: '#0f172a', light: '#ffffff' },
-      });
-
-      res.json({
-        build: meta,
-        downloadPath: `/api/builds/${buildResult.id}/download`,
-        sourceDownloadPath: `/api/builds/${buildResult.id}/source`,
-        previewPath: `/api/builds/${buildResult.id}/preview`,
-        previewHtml: buildResult.previewHtml,
-        downloadUrl,
-        qrDataUrl,
-      });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'APK build failed.';
-      res.status(500).json({ error: message });
+      const payload = errorPayload(err, stage);
+      if (!(err instanceof BuildError)) console.error('[packapk] build failed:', err);
+      if (wantsStream) {
+        send({ type: 'error', ...payload });
+        res.end();
+      } else {
+        const status = err instanceof BuildError && ['upload', 'inspect'].includes(err.stage) ? 400 : 422;
+        res.status(err instanceof BuildError ? status : 500).json(payload);
+      }
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
     }
   },
 );
@@ -391,27 +568,29 @@ app.get('/api/builds/:id', async (req, res) => {
     res.status(404).json({ error: 'Build not found.' });
     return;
   }
-  const downloadUrl = `${getBaseUrl(req)}/api/builds/${id}/download`;
-  const qrDataUrl = await QRCode.toDataURL(downloadUrl, {
-    margin: 1,
-    width: 240,
-    color: { dark: '#0f172a', light: '#ffffff' },
-  });
-  const previewPathOnDisk = path.resolve(BUILDS_DIR, `${id}-preview.html`);
-  const previewHtml =
-    previewPathOnDisk.startsWith(BUILDS_DIR + path.sep) && fs.existsSync(previewPathOnDisk)
-      ? fs.readFileSync(previewPathOnDisk, 'utf8')
-      : '';
-  res.json({
-    build: meta,
-    downloadPath: `/api/builds/${id}/download`,
-    sourceDownloadPath: `/api/builds/${id}/source`,
-    previewPath: `/api/builds/${id}/preview`,
-    previewHtml,
-    downloadUrl,
-    qrDataUrl,
-  });
+  res.json(await buildResponse(req, meta));
 });
+
+// Live preview: serves the exact web assets that went into the APK
+app.get('/api/builds/:id/www/*', (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) {
+    res.status(400).send('Invalid build ID');
+    return;
+  }
+  const wwwDir = path.resolve(BUILDS_DIR, `${id}-www`);
+  const rel = decodeURIComponent((req.params as Record<string, string>)[0] || 'index.html');
+  const filePath = path.resolve(wwwDir, rel);
+  if (!filePath.startsWith(wwwDir + path.sep) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    res.status(404).send('Not found');
+    return;
+  }
+  res.setHeader('Content-Type', getMimeType(filePath));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-cache');
+  fs.createReadStream(filePath).pipe(res);
+});
+
 
 app.get('/api/builds/:id/download', (req, res) => {
   const { id } = req.params;
@@ -475,20 +654,25 @@ app.delete('/api/builds/:id', (req, res) => {
     return;
   }
   buildsMap.delete(id);
-  for (const suffix of ['.apk', '-source.zip', '-preview.html']) {
-    const p = path.resolve(BUILDS_DIR, `${id}${suffix}`);
-    if (p.startsWith(BUILDS_DIR + path.sep) && fs.existsSync(p)) {
-      fs.unlinkSync(p);
-    }
-  }
+  removeBuildFiles(id);
   persistBuildIndex();
   res.json({ ok: true });
 });
 
 // Express JSON error handler for Multer size limits etc.
-app.use((err: Error, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+app.use((err: Error & { code?: string }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (res.headersSent) return next(err);
-  res.status(400).json({ error: err.message || 'Upload error.' });
+  if (err instanceof multer.MulterError) {
+    const msg =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'A file in the upload is larger than 120 MB.'
+        : err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_PART_COUNT'
+          ? 'Too many files in one upload. Upload the project as a .zip instead.'
+          : err.message;
+    res.status(413).json({ error: msg, stage: 'upload', code: 'LIMIT', hint: 'Leave out node_modules and large media files.', details: [] });
+    return;
+  }
+  res.status(400).json(errorPayload(err, 'upload'));
 });
 
 async function start() {
@@ -506,9 +690,17 @@ async function start() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PackAPK server running on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`PackAPK server running. Open http://localhost:${PORT} in your browser.`);
   });
+  // Builds with npm installs can take minutes; Node's default 5-minute request timeout would cut them off.
+  server.requestTimeout = BUILD_TIMEOUT_MS + 5 * 60 * 1000;
+  server.headersTimeout = 120_000;
+  server.keepAliveTimeout = 65_000;
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[packapk] unhandled rejection:', reason);
+});
 
 start();

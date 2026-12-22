@@ -5,12 +5,27 @@ export interface ProjectInspection {
   suggestedPackageId: string;
   suggestedVersion: string;
   entryFile: string;
+  htmlFile?: string;
+  prebuiltDir?: string;
+  sourceEntry?: string;
+  projectRoot?: string;
   fileCount: number;
   totalBytes: number;
   hasTailwind: boolean;
   dependencies: string[];
   warnings: string[];
   filePreview: Array<{ path: string; size: number }>;
+}
+
+export type BuildStage = 'upload' | 'inspect' | 'dependencies' | 'bundle' | 'css' | 'package' | 'sign';
+
+/** Error body returned by /api/inspect and /api/build. */
+export interface ApiError {
+  error: string;
+  stage?: BuildStage;
+  code?: string;
+  hint?: string;
+  details?: string[];
 }
 
 export interface ZipEntryMeta {

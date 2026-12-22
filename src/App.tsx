@@ -19,11 +19,23 @@ import { BuildsView } from './components/BuildsView';
 import { InstallGuideView } from './components/InstallGuideView';
 import {
   formatBytes,
+  type ApiError,
   type AppRoute,
   type BuildMeta,
   type BuildResponse,
+  type BuildStage,
   type ProjectInspection,
 } from './types';
+import {
+  ApiRequestError,
+  collectDroppedFiles,
+  fromFileList,
+  packUpload,
+  readJsonResponse,
+  streamBuild,
+  type PackedUpload,
+  type PickedFile,
+} from './upload';
 
 const COLOR_SWATCHES = [
   { label: 'Emerald', value: '#16a34a' },
@@ -42,13 +54,15 @@ const OPTIONAL_PERMISSIONS = [
   { id: 'android.permission.VIBRATE', label: 'Vibration', desc: 'Haptic feedback' },
 ];
 
-const BUILD_STAGES = [
-  'Inspecting project files',
-  'Bundling web application',
-  'Generating launcher icons',
-  'Compiling manifest, resources, and DEX',
-  'Signing APK (v1 + v2)',
-];
+const STAGE_PROGRESS: Record<BuildStage, { pct: number; label: string }> = {
+  upload: { pct: 6, label: 'Uploading project' },
+  inspect: { pct: 12, label: 'Inspecting project files' },
+  dependencies: { pct: 30, label: 'Installing npm packages' },
+  bundle: { pct: 60, label: 'Bundling web application' },
+  css: { pct: 70, label: 'Compiling styles' },
+  package: { pct: 82, label: 'Compiling manifest, resources, and DEX' },
+  sign: { pct: 94, label: 'Signing APK (v1 + v2)' },
+};
 
 const PACKAGE_ID_RE = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/i;
 
@@ -56,10 +70,11 @@ export default function App() {
   const [route, setRoute] = useState<AppRoute>('builder');
 
   // Upload & inspection state
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [relativePaths, setRelativePaths] = useState<string[]>([]);
+  const [packedUpload, setPackedUpload] = useState<PackedUpload | null>(null);
+  const [uploadId, setUploadId] = useState<string | null>(null);
   const [inspection, setInspection] = useState<ProjectInspection | null>(null);
   const [inspecting, setInspecting] = useState(false);
+  const [inspectingLabel, setInspectingLabel] = useState('Inspecting project files...');
   const [isDragging, setIsDragging] = useState(false);
   const [showFilesList, setShowFilesList] = useState(false);
   const [localPreviewHtml, setLocalPreviewHtml] = useState<string | null>(null);
@@ -84,11 +99,13 @@ export default function App() {
 
   // Build state
   const [building, setBuilding] = useState(false);
-  const [buildStageIdx, setBuildStageIdx] = useState(0);
+  const [buildStage, setBuildStage] = useState<{ stage: BuildStage; message: string }>({ stage: 'upload', message: '' });
   const [buildResult, setBuildResult] = useState<BuildResponse | null>(null);
   const [showContents, setShowContents] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorInfo, setErrorInfo] = useState<ApiError | null>(null);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
 
   // Builds list state
   const [builds, setBuilds] = useState<BuildMeta[]>([]);
@@ -117,13 +134,29 @@ export default function App() {
     fetchBuilds();
   }, [fetchBuilds]);
 
+  const showError = (err: unknown, fallback: string) => {
+    if (err instanceof ApiRequestError) {
+      setErrorMsg(err.info.error || fallback);
+      setErrorInfo(err.info);
+    } else {
+      setErrorMsg(err instanceof Error ? err.message : fallback);
+      setErrorInfo(null);
+    }
+    setShowErrorDetails(false);
+  };
+
+  const clearError = () => {
+    setErrorMsg(null);
+    setErrorInfo(null);
+  };
+
   const resetBuilder = () => {
-    setSelectedFiles([]);
-    setRelativePaths([]);
+    setPackedUpload(null);
+    setUploadId(null);
     setInspection(null);
     setLocalPreviewHtml(null);
     setBuildResult(null);
-    setErrorMsg(null);
+    clearError();
     setShowFilesList(false);
     setShowContents(false);
     setAppName('');
@@ -143,51 +176,48 @@ export default function App() {
     setPackageName(insp.suggestedPackageId);
     setVersionName(insp.suggestedVersion);
     setBuildResult(null);
-    setErrorMsg(null);
+    clearError();
   };
 
-  const handleFilesSelected = async (fileList: FileList | File[]) => {
-    const arr = Array.from(fileList);
-    if (arr.length === 0) return;
+  const uploadForm = (packed: PackedUpload) => {
+    const form = new FormData();
+    form.append('files', packed.blob, packed.name);
+    form.append('relativePaths', JSON.stringify([packed.name]));
+    form.append('label', packed.label);
+    return form;
+  };
 
-    const rels = arr.map((f) => {
-      const withRel = f as File & { webkitRelativePath?: string };
-      return withRel.webkitRelativePath && withRel.webkitRelativePath.length > 0
-        ? withRel.webkitRelativePath
-        : f.name;
-    });
+  const handleFilesSelected = async (picked: PickedFile[]) => {
+    if (picked.length === 0) return;
 
-    setErrorMsg(null);
+    clearError();
     setInspecting(true);
-    setSelectedFiles(arr);
-    setRelativePaths(rels);
+    setInspectingLabel(picked.length > 1 ? `Packing ${picked.length} files...` : 'Inspecting project files...');
+    setPackedUpload(null);
+    setUploadId(null);
     setBuildResult(null);
     setLocalPreviewHtml(null);
 
-    if (arr.length === 1 && /\.html?$/i.test(arr[0].name)) {
+    if (picked.length === 1 && /\.html?$/i.test(picked[0].file.name)) {
       try {
-        setLocalPreviewHtml(await arr[0].text());
+        setLocalPreviewHtml(await picked[0].file.text());
       } catch {
         setLocalPreviewHtml(null);
       }
     }
 
     try {
-      const form = new FormData();
-      arr.forEach((f) => form.append('files', f, f.name));
-      form.append('relativePaths', JSON.stringify(rels));
-
-      const resp = await fetch('/api/inspect', { method: 'POST', body: form });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Could not inspect uploaded project.');
-      }
-      applyInspection(data.inspection as ProjectInspection);
+      const packed = await packUpload(picked);
+      setInspectingLabel('Inspecting project files...');
+      const resp = await fetch('/api/inspect', { method: 'POST', body: uploadForm(packed) });
+      const data = await readJsonResponse<{ inspection: ProjectInspection; uploadId?: string }>(resp);
+      setPackedUpload(packed);
+      setUploadId(data.uploadId ?? null);
+      applyInspection(data.inspection);
     } catch (err) {
       setInspection(null);
-      setSelectedFiles([]);
-      setRelativePaths([]);
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to read uploaded files.');
+      setPackedUpload(null);
+      showError(err, 'Failed to read uploaded files.');
     } finally {
       setInspecting(false);
     }
@@ -228,20 +258,12 @@ export default function App() {
   );
 
   const handleBuild = async () => {
-    if (!canBuild || !inspection) return;
-    setErrorMsg(null);
+    if (!canBuild || !inspection || !packedUpload) return;
+    clearError();
     setBuilding(true);
-    setBuildStageIdx(0);
-
-    const timer = window.setInterval(() => {
-      setBuildStageIdx((prev) => (prev < BUILD_STAGES.length - 1 ? prev + 1 : prev));
-    }, 260);
+    setBuildStage({ stage: 'upload', message: '' });
 
     try {
-      const form = new FormData();
-      selectedFiles.forEach((f) => form.append('files', f, f.name));
-      form.append('relativePaths', JSON.stringify(relativePaths));
-
       const normalizedPackage = packageName.trim().toLowerCase();
       const latestExistingCode = builds
         .filter((b) => b.packageName.toLowerCase() === normalizedPackage)
@@ -250,37 +272,46 @@ export default function App() {
         ? Math.max(latestExistingCode, versionCode, 1) + 1
         : 1;
 
-      form.append('appName', appName.trim());
-      form.append('packageName', normalizedPackage);
-      form.append('versionName', versionName.trim() || '1.0.0');
-      form.append('versionCode', String(computedVersionCode));
-      form.append('minSdkVersion', String(minSdkVersion));
-      form.append('targetSdkVersion', '34');
-      form.append('orientation', orientation);
-      form.append('fullscreen', String(fullscreen));
-      form.append('usesCleartextTraffic', String(usesCleartextTraffic));
-      form.append('themeColor', themeColor);
-      form.append('backgroundColor', backgroundColor);
-      form.append('permissions', JSON.stringify(permissions));
-      if (iconFile) {
-        form.append('icon', iconFile, iconFile.name);
+      const makeForm = (includeFiles: boolean) => {
+        const form = includeFiles ? uploadForm(packedUpload) : new FormData();
+        if (!includeFiles && uploadId) form.append('uploadId', uploadId);
+        form.append('appName', appName.trim());
+        form.append('packageName', normalizedPackage);
+        form.append('versionName', versionName.trim() || '1.0.0');
+        form.append('versionCode', String(computedVersionCode));
+        form.append('minSdkVersion', String(minSdkVersion));
+        form.append('targetSdkVersion', '34');
+        form.append('orientation', orientation);
+        form.append('fullscreen', String(fullscreen));
+        form.append('usesCleartextTraffic', String(usesCleartextTraffic));
+        form.append('themeColor', themeColor);
+        form.append('backgroundColor', backgroundColor);
+        form.append('permissions', JSON.stringify(permissions));
+        if (iconFile) form.append('icon', iconFile, iconFile.name);
+        return form;
+      };
+
+      const onProgress = (stage: BuildStage, message: string) => setBuildStage({ stage, message });
+      let result: BuildResponse;
+      try {
+        // Reuse the upload the server already has; fall back to re-uploading if it expired
+        result = await streamBuild(makeForm(!uploadId), onProgress);
+      } catch (err) {
+        if (uploadId && err instanceof ApiRequestError && err.info.hint === 'UPLOAD_EXPIRED') {
+          setUploadId(null);
+          result = await streamBuild(makeForm(true), onProgress);
+        } else {
+          throw err;
+        }
       }
 
-      const resp = await fetch('/api/build', { method: 'POST', body: form });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'APK build failed.');
-      }
-
-      const result = data as BuildResponse;
-      setBuildStageIdx(BUILD_STAGES.length - 1);
+      setBuildStage({ stage: 'sign', message: 'Done' });
       setVersionCode(result.build.versionCode);
       setBuildResult(result);
       fetchBuilds();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not build APK.');
+      showError(err, 'Could not build APK.');
     } finally {
-      window.clearInterval(timer);
       setBuilding(false);
     }
   };
@@ -327,11 +358,14 @@ export default function App() {
     }
   };
 
-  const onDrop = (e: React.DragEvent) => {
+  const onDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      handleFilesSelected(e.dataTransfer.files);
+    try {
+      const picked = await collectDroppedFiles(e.dataTransfer);
+      if (picked.length > 0) handleFilesSelected(picked);
+    } catch (err) {
+      showError(err, 'Could not read the dropped files.');
     }
   };
 
@@ -520,10 +554,39 @@ export default function App() {
           {errorMsg && (
             <div
               role="alert"
-              className="mb-6 flex items-start gap-2.5 rounded-2xl border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
+              className="mb-6 rounded-2xl border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
             >
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <span>{errorMsg}</span>
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <div className="min-w-0 flex-1">
+                  <span>{errorMsg}</span>
+                  {errorInfo?.stage && (
+                    <span className="ml-2 font-mono text-[11px] text-rose-300/70">
+                      [{errorInfo.stage}{errorInfo.code ? ` · ${errorInfo.code}` : ''}]
+                    </span>
+                  )}
+                  {errorInfo?.hint && errorInfo.hint !== 'UPLOAD_EXPIRED' && (
+                    <p className="mt-1 text-xs text-rose-200/80">{errorInfo.hint}</p>
+                  )}
+                  {errorInfo?.details && errorInfo.details.length > 0 && (
+                    <div className="mt-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowErrorDetails((v) => !v)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-rose-300 hover:text-white"
+                      >
+                        {showErrorDetails ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        {showErrorDetails ? 'Hide details' : 'Show details'}
+                      </button>
+                      {showErrorDetails && (
+                        <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/40 p-3 font-mono text-[11px] leading-relaxed text-rose-100">
+                          {errorInfo.details.join('\n')}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
@@ -793,7 +856,7 @@ export default function App() {
                       accept=".zip,.html,.htm,.tsx,.jsx,.ts,.js,.css,.json,.svg,.png,.jpg,.jpeg,.webp"
                       className="hidden"
                       onChange={(e) => {
-                        if (e.target.files) handleFilesSelected(e.target.files);
+                        if (e.target.files) handleFilesSelected(fromFileList(e.target.files));
                         e.target.value = '';
                       }}
                     />
@@ -804,7 +867,7 @@ export default function App() {
                       webkitdirectory=""
                       className="hidden"
                       onChange={(e) => {
-                        if (e.target.files) handleFilesSelected(e.target.files);
+                        if (e.target.files) handleFilesSelected(fromFileList(e.target.files));
                         e.target.value = '';
                       }}
                     />
@@ -830,7 +893,7 @@ export default function App() {
                         )}
                         <p className="mt-3 text-sm font-medium text-white">
                           {inspecting
-                            ? 'Inspecting project files...'
+                            ? inspectingLabel
                             : 'Drop your .zip, folder, or files here'}
                         </p>
                         <p className="mt-1 text-xs text-zinc-500">
@@ -1231,7 +1294,9 @@ export default function App() {
                       {building ? (
                         <>
                           <Loader2 className="h-4 w-4 animate-spin" />
-                          <span>{BUILD_STAGES[buildStageIdx]}...</span>
+                          <span className="truncate">
+                            {buildStage.message || STAGE_PROGRESS[buildStage.stage].label}...
+                          </span>
                         </>
                       ) : (
                         <>
@@ -1246,7 +1311,7 @@ export default function App() {
                         <div
                           className="h-full rounded-full bg-emerald-500 transition-all duration-300"
                           style={{
-                            width: `${((buildStageIdx + 1) / BUILD_STAGES.length) * 100}%`,
+                            width: `${STAGE_PROGRESS[buildStage.stage].pct}%`,
                           }}
                         />
                       </div>
@@ -1272,7 +1337,7 @@ export default function App() {
                   fullscreen={fullscreen}
                   iconDataUrl={buildResult?.build.iconPreviewDataUrl ?? iconDataUrl}
                   previewSrcUrl={buildResult?.previewPath ?? null}
-                  previewSrcDoc={buildResult?.previewHtml ?? localPreviewHtml}
+                  previewSrcDoc={buildResult ? (buildResult.previewHtml ?? null) : localPreviewHtml}
                   orientation={orientation}
                 />
 

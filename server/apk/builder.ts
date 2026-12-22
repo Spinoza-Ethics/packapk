@@ -12,9 +12,12 @@ import { buildAndroidStudioSourceZip } from './sourceZip.js';
 import {
   bundleProjectForAndroid,
   sanitizePackageId,
+  type BundledAsset,
+  type ProgressFn,
   type ProjectInspection,
   type VirtualFile,
 } from './bundler.js';
+import { BuildError } from './errors.js';
 import type { ZipEntryInput, ZipEntryMeta } from './zip.js';
 
 export interface BuildOptions {
@@ -55,6 +58,8 @@ export interface BuildResult {
   warnings: string[];
   entries: ZipEntryMeta[];
   previewHtml: string;
+  /** Final web assets (assets/www/), kept so the live preview can serve them. */
+  assets: BundledAsset[];
   apkBuffer: Buffer;
   sourceZipBuffer: Buffer;
 }
@@ -99,16 +104,17 @@ export async function buildApkPackage(
   files: VirtualFile[],
   inspection: ProjectInspection,
   rawOptions: BuildOptions,
+  onProgress?: ProgressFn,
 ): Promise<BuildResult> {
+  const progress: ProgressFn = onProgress ?? (() => {});
   const start = Date.now();
   const id = crypto.randomUUID();
   const builtAtIso = new Date().toISOString();
 
-  const appName = (rawOptions.appName || inspection.suggestedAppName).trim().slice(0, 48) || 'My App';
+  const appName = (rawOptions.appName || inspection.suggestedAppName).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 48) || 'My App';
   const packageName = sanitizePackageId(rawOptions.packageName, appName);
-  const versionName = /^\d+(\.\d+){0,2}(-[a-zA-Z0-9.]+)?$/.test(rawOptions.versionName)
-    ? rawOptions.versionName
-    : '1.0.0';
+  const rawVersion = String(rawOptions.versionName || '').trim().replace(/^v/i, '');
+  const versionName = /^\d+(\.\d+){0,3}(-[a-zA-Z0-9.]+)?$/.test(rawVersion) ? rawVersion : '1.0.0';
   const versionCode = Math.max(1, Math.min(2147483647, Math.floor(Number(rawOptions.versionCode) || 1)));
   const minSdkVersion = Math.max(24, Math.min(34, Math.floor(Number(rawOptions.minSdkVersion) || 24)));
   const targetSdkVersion = Math.max(minSdkVersion, Math.min(35, Math.floor(Number(rawOptions.targetSdkVersion) || 34)));
@@ -132,7 +138,12 @@ export async function buildApkPackage(
     inspection,
     appName,
     themeColor,
+    progress,
   );
+  if (!rawAssets.some((a) => a.zipPath === 'index.html')) {
+    throw new BuildError('package', 'INTERNAL', 'The bundled app has no index.html.');
+  }
+  progress('package', 'Generating launcher icons and Android manifest');
 
   const overlayInfo = {
     appName,
@@ -201,6 +212,7 @@ export async function buildApkPackage(
   ];
 
   // 5. Sign APK with v1 (JAR PKCS#7) + v2 (APK Signature Scheme v2)
+  progress('sign', 'Signing APK (v1 + v2)');
   const { apkBuffer, entries, sha256, certFingerprintSha256 } = buildAndSignApk(
     zipEntries,
     appName,
@@ -252,6 +264,7 @@ export async function buildApkPackage(
     warnings: bundleWarnings,
     entries,
     previewHtml,
+    assets,
     apkBuffer,
     sourceZipBuffer,
   };

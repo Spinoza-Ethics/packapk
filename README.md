@@ -11,7 +11,7 @@ Think of it like a gift-wrapping machine: you put your web app in, and it comes 
 - A project that imports other, less common npm packages needs **Node.js 22 or newer** (which includes `npm`) installed on the PC: https://nodejs.org
 
 ## How to use it (easiest way, no setup)
-1. Download **`PackApk-v1.0.0.zip`** from the `dist` folder in this project (or from the release page), then right-click it and choose **Extract All**. Put the extracted **`PackAPK.exe`** somewhere easy to find, like your Desktop. The zip contains just `PackAPK.exe` and a short `README.txt`.
+1. Download the newest **`PackApk` zip** from the [release page](https://github.com/Spinoza-Ethics/packapk/releases), then right-click it and choose **Extract All**. Put the extracted **`PackAPK.exe`** somewhere easy to find, like your Desktop. The zip contains just `PackAPK.exe` and a short `README.txt`.
 2. Double-click **`PackAPK.exe`**.
    - The first launch unpacks its files once (a few seconds).
    - A black console window opens, and your browser opens PackAPK automatically.
@@ -66,7 +66,7 @@ You only need this if you want to change PackAPK itself; the exe above needs no 
 ## For developers
 - **Exact copy-paste commands:** see [`Developer Tools/Build Commands.md`](Developer%20Tools/Build%20Commands.md).
 - `npm test` runs the build pipeline tests. `npm run lint` checks types. `npm run build` builds the UI.
-- `npm run exe` rebuilds `release/PackAPK.exe` (Windows x64). It builds the UI, bundles the server, and packs the server, UI, and runtime packages into one self-contained Node executable. The first build needs internet access once to fetch the `postject` injector tool.
+- `npm run exe` builds `release/PackAPK.exe` (Windows x64). The exe is not saved in git; a release deletes it after putting it in the zip. It builds the UI, bundles the server, and packs the server, UI, and runtime packages into one self-contained Node executable. The first build needs internet access once to fetch the `postject` injector tool.
 - One-command release: `.\buildrelease` asks whether to make a release and its name (or pass `-ReleaseName "PackApk v1.0.1"`; add `-SkipTests` to skip tests). It bumps the version in `package.json`, builds the exe, writes `dist\<name>.zip` with `PackAPK.exe` and a `README.txt`, and stages your changes in git. It never commits or pushes.
 - Manual zip (after `npm run exe`): `powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\packageRelease.ps1" -Name "PackApk v1.0.0" -Version "1.0.0"`. It refuses to overwrite an existing zip unless `-Force` is passed.
 - Publish on push (optional): run `git config core.hooksPath .githooks` once, then `git push origin main` creates the GitHub Release with `gh` for a pending build (see `Developer Tools/Build Commands.md`). `buildrelease` itself never pushes or publishes.

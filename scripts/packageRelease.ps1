@@ -137,10 +137,14 @@ try {
   }
 
   $zip = Get-Item -LiteralPath $zipPath
-  $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath
+  # .NET instead of Get-FileHash, which can be missing when PowerShell 7 starts Windows PowerShell
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $stream = [System.IO.File]::OpenRead($zipPath)
+  try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+  finally { $stream.Dispose(); $sha.Dispose() }
   Write-Output "Created: $($zip.FullName)"
   Write-Output "Size: $([math]::Round($zip.Length / 1MB, 1)) MB"
-  Write-Output "SHA256: $($hash.Hash)"
+  Write-Output "SHA256: $hash"
   Write-Output "Secret check: clean ($($entries.Count) zip entries, $($payloadEntries.Count) payload files)"
 } catch {
   if ($zipCreated) {

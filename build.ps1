@@ -116,7 +116,7 @@ try {
   if (-not $ReleaseName) { $ReleaseName = "PackApk-v$newVersion" }
   $ReleaseName = Assert-ValidReleaseName $ReleaseName
   $tag = [regex]::Replace($ReleaseName, ' +', '-')
-  Invoke-Step 'Package zip' { powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\packageRelease.ps1') -Name $ReleaseName -Version $newVersion }
+  Invoke-Step 'Package zip' { & (Join-Path $root 'scripts\packageRelease.ps1') -Name $ReleaseName -Version $newVersion }
   $zipPath = Join-Path $root ('dist\' + $tag + '.zip')
   if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
     throw "Release zip was not created: $zipPath"
@@ -129,7 +129,11 @@ try {
   Set-Content -LiteralPath $pendingRelease -Value $tag -Encoding UTF8
   Write-Output "Pending release recorded: $tag"
 
-  # 6. Stage changes (never commits or pushes; .gitignore keeps build\, dist\, node_modules and .env out)
+  # The exe is inside the zip now, so remove the loose copy to keep it out of git
+  Remove-Item -LiteralPath (Join-Path $root 'release\PackAPK.exe') -Force
+  Write-Output 'Deleted release\PackAPK.exe (it is inside the zip).'
+
+  # 6. Stage changes (never commits or pushes; .gitignore keeps build\, dist\, release\, node_modules and .env out)
   Invoke-Step 'Staging changes in git' { git -C $root add -A }
   Write-Output "Done. Release zip: $zipPath"
 } catch {

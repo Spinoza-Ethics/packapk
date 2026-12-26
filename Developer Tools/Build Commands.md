@@ -1,26 +1,26 @@
 # Build Commands
 
-Type these in a PowerShell terminal opened in the project folder.
+Type these in a PowerShell 7 terminal opened in the project folder. The short names come from two functions in your PowerShell profile (`$PROFILE`); without them, type `.\builddev` and `.\buildrelease`.
 
 ## Everyday
 
 ```
-.\builddev
+builddev
 ```
 Runs PackAPK for development at http://localhost:3000. Installs locked dependencies first if `node_modules` is missing. Stop with Ctrl+C.
 
 ```
-.\buildrelease
+buildrelease
 ```
-Asks whether to make a release (y/N) and its name. It bumps the version, tests, builds `release\PackAPK.exe`, and for a release also writes `dist\<tag>.zip` and stages all changes in git (`git add -A`). It never commits or pushes.
+Asks whether to make a release (y/N) and its name. It bumps the version, tests, builds `release\PackAPK.exe`, and for a release also writes `dist\<tag>.zip`, deletes the loose exe, and stages all changes in git (`git add -A`). A build-only run keeps the exe. It never commits or pushes.
 
 ## Options
 
 ```
-.\buildrelease -ReleaseName "PackApk v1.0.1"
-.\buildrelease -SkipTests
-.\buildrelease -NoRelease
-.\buildrelease -NoBump
+buildrelease -ReleaseName "PackApk v1.0.2"
+buildrelease -SkipTests
+buildrelease -NoRelease
+buildrelease -NoBump
 ```
 
 ## Other commands

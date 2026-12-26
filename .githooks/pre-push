@@ -1,5 +1,5 @@
 #!/bin/sh
-# Publishes a pending PackAPK release after `git push` updates main.
+# Uploads Git LFS files, then publishes a pending PackAPK release after `git push` updates main.
 # Enable once per clone with: git config core.hooksPath .githooks
 
 remote="$1"
@@ -7,6 +7,15 @@ url="$2"
 hook_dir=$(dirname "$0")
 refs_file=$(mktemp)
 cat > "$refs_file"
+
+# core.hooksPath replaces Git LFS's own pre-push hook, so run its upload here.
+if ! git lfs pre-push "$remote" "$url" < "$refs_file"; then
+  rm -f "$refs_file"
+  exit 1
+fi
+
+# Don't pass PowerShell 7's module path to Windows PowerShell.
+unset PSModulePath
 powershell -NoProfile -ExecutionPolicy Bypass -File "$hook_dir/../tools/release_on_push.ps1" -Remote "$remote" -Url "$url" -RefsFile "$refs_file"
 status=$?
 rm -f "$refs_file"

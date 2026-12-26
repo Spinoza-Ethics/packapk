@@ -17,3 +17,6 @@
 ## Release zip packaging (2026-12-26)
 - Tester releases are zipped into `dist/<tag>.zip` by `scripts/packageRelease.ps1`, using temp staging with only `PackAPK.exe` and a generated `README.txt`.
 - The script validates the release name (no control chars or forbidden filename characters; spaces become hyphens), checks the zip entries, and refuses to replace an existing zip unless `-Force` is passed.
+
+## Exe kept out of git (2026-12-26)
+- The exe exceeds GitHub's 100 MB limit and is already inside the release zip, so a release deletes it and `release/` is git-ignored.

@@ -30,89 +30,69 @@ if ((Test-Path -LiteralPath $zipPath) -and -not $Force) {
   throw "Release zip already exists: $zipPath. Use -Force only after checking it is safe to replace."
 }
 
+$templatePath = Join-Path $projectRoot 'tools\testerReadme.txt'
+if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
+  throw 'tools\testerReadme.txt was not found.'
+}
+$template = [System.IO.File]::ReadAllText($templatePath)
+$releaseTitle = "$releaseName (Windows 64-bit)"
+$readme = $template.Replace('{{NAME}}', $releaseName)
+$readme = $readme.Replace('{{UNDERLINE}}', ('=' * $releaseTitle.Length))
+$readme = $readme.Replace('{{VERSION}}', $Version)
+if ($readme.Contains('{{')) {
+  throw 'tools\testerReadme.txt still contains an unfilled placeholder.'
+}
+
+function Test-SecretContent([string]$text) {
+  $patterns = @(
+    'AKIA[0-9A-Z]{16}',
+    'ASIA[0-9A-Z]{16}',
+    'sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}',
+    'gh[pousr]_[A-Za-z0-9]{20,}',
+    'github_pat_[A-Za-z0-9_]{20,}',
+    'AIza[0-9A-Za-z_-]{30,}',
+    'xox[baprs]-[A-Za-z0-9-]{10,}',
+    '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+  )
+  foreach ($pattern in $patterns) {
+    if ([regex]::IsMatch($text, $pattern)) { return $true }
+  }
+  return $false
+}
+
+function Test-ForbiddenName([string]$name) {
+  return [regex]::IsMatch($name, '(?i)(^|/)(\.env(\..*)?|id_rsa.*|id_ed25519.*|credentials(\.json)?|.*\.(pem|key|pfx|p12))$')
+}
+
+function Get-PayloadEntries([string]$exeFilePath) {
+  $bytes = [System.IO.File]::ReadAllBytes($exeFilePath)
+  $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+  $index = $text.IndexOf('PAPK1', [System.StringComparison]::Ordinal)
+  while ($index -ge 0) {
+    if ($index + 12 -le $bytes.Length) {
+      $length = [BitConverter]::ToUInt32($bytes, $index + 8)
+      if ($length -gt 0 -and ($index + 12 + $length) -le $bytes.Length) {
+        $json = [System.Text.Encoding]::UTF8.GetString($bytes, $index + 12, [int]$length)
+        if ($json.StartsWith('{"version":')) {
+          try {
+            $header = $json | ConvertFrom-Json
+            if ($header.files) {
+              return @($header.files | ForEach-Object { $_.p })
+            }
+          } catch { }
+        }
+      }
+    }
+    $index = $text.IndexOf('PAPK1', $index + 1, [System.StringComparison]::Ordinal)
+  }
+  return @()
+}
+
 $staging = Join-Path ([System.IO.Path]::GetTempPath()) ('packapk-release-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging | Out-Null
+$zipCreated = $false
 try {
   Copy-Item -LiteralPath $exePath -Destination (Join-Path $staging 'PackAPK.exe')
-
-  $releaseTitle = "$releaseName (Windows 64-bit)"
-  $underline = '=' * $releaseTitle.Length
-  $readme = @"
-$releaseTitle
-$underline
-
-PackAPK turns a website or web app you made into an Android app file (an APK).
-This package contains only:
-  - PackAPK.exe
-  - README.txt
-
-Requirements
-------------
-- Windows 10 or 11 (64-bit). No installer or admin rights needed.
-- Internet access while building an APK, so PackAPK can download any extra npm
-  packages your app uses. Most common packages (React, Tailwind, lucide-react,
-  Google Gen AI) are already included.
-- If your project imports other, less common npm packages, install Node.js 22
-  or newer (which includes npm) from https://nodejs.org first.
-
-How to start
-------------
-1. Extract this zip to a folder you can write to (for example, your Desktop or
-   Documents folder).
-2. Double-click PackAPK.exe.
-   - The first launch unpacks its files once (a few seconds) into
-     %LOCALAPPDATA%\PackAPK.
-   - A black console window opens and your browser opens PackAPK automatically.
-   - If the browser does not open by itself, go to http://localhost:3000 or use
-     the address printed in the console window.
-
-How to stop
------------
-Close the black console window. That stops PackAPK.
-
-If you double-click PackAPK.exe while it is already running, it just reopens
-the page in your browser.
-
-How to make an APK
-------------------
-1. Drop in your project. A .zip file, a whole folder, or a single
-   .html/.tsx file all work. You do not need to remove node_modules; PackAPK
-   skips it for you.
-2. Pick a name and icon, then press "Build installable APK".
-3. Click "Download APK". The file is saved on your computer (usually in your
-   Downloads folder).
-4. Move the APK to your phone by USB cable, cloud storage (Google Drive,
-   OneDrive, Dropbox), or email.
-5. On your phone, open Downloads or the Files app and tap the APK. If Android
-   blocks installs, allow "Install unknown apps" for the app you are using
-   (Files, Drive, or your email app). If Play Protect warns you, tap
-   "More details", then "Install anyway".
-
-Windows SmartScreen warning
----------------------------
-PackAPK.exe is not signed with a paid certificate, so Windows may show
-"Windows protected your PC" on first launch. Click "More info", then "Run
-anyway".
-
-Where PackAPK keeps files
--------------------------
-- Runtime files: %LOCALAPPDATA%\PackAPK
-- Build history and the signing key: %TEMP%\packapk-builds
-
-You can delete the %LOCALAPPDATA%\PackAPK folder to reclaim space. Keep the
-temp build folder if you want to update an app you already installed on your
-phone, because it holds the signing key.
-
-Privacy and network
--------------------
-PackAPK runs locally on your computer at http://localhost:<port>. It does not
-upload your project to a PackAPK service. When your app needs a package that
-is not built in, PackAPK downloads it from the npm registry.
-
-Version
--------
-$Version
-"@
 
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
   [System.IO.File]::WriteAllText((Join-Path $staging 'README.txt'), $readme, $utf8NoBom)
@@ -122,11 +102,18 @@ $Version
   } else {
     Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zipPath
   }
+  $zipCreated = $true
 
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
   try {
     $entries = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
+    $readmeEntry = $archive.GetEntry('README.txt')
+    $readmeText = ''
+    if ($readmeEntry) {
+      $reader = New-Object System.IO.StreamReader($readmeEntry.Open(), [System.Text.Encoding]::UTF8)
+      try { $readmeText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    }
   } finally {
     $archive.Dispose()
   }
@@ -134,12 +121,32 @@ $Version
   if (($entries -join ',') -ne ($expected -join ',')) {
     throw "Unexpected zip contents: $($entries -join ', ')"
   }
+  foreach ($entry in $entries) {
+    if ($entry -ne 'PackAPK.exe' -and $entry -ne 'README.txt' -and (Test-ForbiddenName $entry)) {
+      throw "Package contains a forbidden file: $entry"
+    }
+  }
+  if (Test-SecretContent $readmeText) {
+    throw 'Secret check failed: README.txt looks like it contains an API key or private key. The zip was deleted.'
+  }
+  $payloadEntries = @(Get-PayloadEntries $exePath)
+  foreach ($entry in $payloadEntries) {
+    if (Test-ForbiddenName $entry) {
+      throw "Secret check failed: the embedded app payload contains a forbidden file ($entry). The zip was deleted."
+    }
+  }
 
   $zip = Get-Item -LiteralPath $zipPath
   $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath
   Write-Output "Created: $($zip.FullName)"
   Write-Output "Size: $([math]::Round($zip.Length / 1MB, 1)) MB"
   Write-Output "SHA256: $($hash.Hash)"
+  Write-Output "Secret check: clean ($($entries.Count) zip entries, $($payloadEntries.Count) payload files)"
+} catch {
+  if ($zipCreated) {
+    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+  }
+  throw
 } finally {
   Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
 }

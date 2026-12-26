@@ -13,8 +13,11 @@
 - `npm run build`: builds the UI into `dist/`. Production mode is `NODE_ENV=production` with `dist/index.html` present.
 - `npm run lint`: `tsc --noEmit`.
 - `npm test`: `tsx --test server/apk/*.test.ts`. npm is stubbed, so the suite runs offline. `PACKAPK_TEST_NPM=1` adds a real-registry test.
-- `npm run exe`: builds `release/PackAPK.exe` (Windows x64; other hosts get `release/PackAPK`). It runs `vite build`, bundles `server.ts` with esbuild (bare packages external), packs server + `dist/` + a runtime-closure of `node_modules` into a `PAPK1` archive, creates a Node SEA blob, and injects it into a copy of `process.execPath` with `npx postject@1.0.0-alpha.6` (needs network once). `build/` is used temporarily and removed on success. Run `npm run exe` after changing server or UI code.
-- `powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\packageRelease.ps1" -Name "<Release Name>" -Version "<version>"`: validates the release name, stages `release/PackAPK.exe` with a generated tester `README.txt` in a temp folder, and writes `dist/<Name-with-hyphens>.zip` containing only those two files. Refuses to overwrite an existing zip unless `-Force` is passed. Run after `npm run exe`; the Vite build clears `dist/`.
+- `npm run exe`: builds `release/PackAPK.exe` (Windows x64; other hosts get `release/PackAPK`). It runs `vite build`, bundles `server.ts` with esbuild (bare packages external), packs server + `dist/` + a runtime-closure of `node_modules` into a `PAPK1` archive, creates a Node SEA blob, and injects it into a copy of `process.execPath` with `npx postject@1.0.0-alpha.6` (needs network once). It clears `build\` and `dist\` on the way. Run `npm run exe` after changing server or UI code.
+- `.\builddev` (`dev.ps1`): `npm ci` if `node_modules` is missing, then `npm run dev`. `.\buildrelease` wraps `build.ps1`. Command list: `Developer Tools/Build Commands.md`.
+- `.\build.ps1 [-SkipTests] [-NoBump] [-NoRelease] [-ReleaseName "<name>"] [-Version "<x.y.z>"]`: one-command release. Bumps the `package.json` patch version, runs tests (unless `-SkipTests`), runs `npm run exe`, then stages `PackAPK.exe` + generated `README.txt` into `dist\<tag>.zip` (tag = release name with spaces as `-`; default `PackApk-v<version>`) and records `build\publish-name.txt` + `build\publish-release.txt`. `-ReleaseName` implies a release and asks nothing; `-NoRelease` or a name of `no` builds without a zip. Run interactively with no name, it asks `Make a GitHub Release from this build? (y/N)` then `Release name? (or no for build only)`; redirected input is never prompted. Failed or build-only runs clear pending markers. Prints `[n/N]` steps; a successful release ends with `git add -A`.
+- `powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\packageRelease.ps1" -Name "<Release Name>" -Version "<version>" [-Force]`: validates the release name, fills `tools\testerReadme.txt` with name/version, stages `release/PackAPK.exe` + `README.txt`, writes `dist\<tag>.zip` with only those two files, and runs the secret check (entry list, forbidden payload filenames, README key patterns). A failed check deletes the zip and prints no secret. Refuses to overwrite an existing zip unless `-Force`. Run after `npm run exe`; the Vite build clears `dist/`.
+- `git config core.hooksPath .githooks` (ask before running): enables `.githooks\pre-push`, which calls `tools\release_on_push.ps1`. On a push that includes `main` with pending markers, a detached waiter confirms the push landed, creates the GitHub Release with `gh release create <tag> dist\<tag>.zip --title <name>`, clears the markers, and logs to `build\release-on-push.log`. Exact commands: `Developer Tools/Build Commands.md`.
 - Windows: npm is spawned through `cmd.exe /d /s /c` (see `server/apk/deps.ts`).
 
 ## Directory structure
@@ -40,8 +43,12 @@ scripts/
   buildExe.mjs         Standalone exe builder: runtime package closure, PAPK1 payload archive, SEA blob + postject
   seaBootstrap.cjs     Embedded SEA launcher: unpacks payload once to %LOCALAPPDATA%\PackAPK\runtime-<hash>,
                        picks a free port, sets NODE_ENV=production, starts server.mjs, opens the browser
-  packageRelease.ps1   Tester zip packager: validates release name, stages exe + generated README.txt, writes
-                       dist/<tag>.zip, verifies the entries, refuses overwrite without -Force
+  packageRelease.ps1   Tester zip packager: name rules, README from tools\testerReadme.txt, dist\<tag>.zip,
+                       entry-list + secret scan (deletes bad zip), refuses overwrite without -Force
+tools/
+  testerReadme.txt     Tester README template ({{NAME}}, {{UNDERLINE}}, {{VERSION}} filled by packageRelease.ps1)
+  release_on_push.ps1  Push-to-publish helper called by .githooks\pre-push: waits for main to land, gh release create
+.githooks/pre-push     Git hook: hands pushed refs to tools\release_on_push.ps1 (enabled via core.hooksPath)
 src/                   React UI entry: main.tsx (imports Geist + index.css), App.tsx (shell/state/handlers, ~500 lines),
                        index.css (Tailwind v4 + shadcn tokens/palette + data-state custom variants), upload.ts, types.ts
   hooks/
@@ -71,10 +78,15 @@ components.json        shadcn config (style radix-nova, Tailwind CSS src/index.c
 docs/decisions.md      Short decision log (palette, shadcn CLI quirks, test fixture change)
 dist/                  Built UI (vite build); served in production and packed into the exe. Also holds tester release zips
                        such as PackApk-v1.0.0.zip; recreate the zip after rebuilding (Vite clears dist/)
-release/PackAPK.exe    Built standalone executable (Windows x64, ~102 MB); rebuild with `npm run exe`
+release/PackAPK.exe    Built standalone executable (Windows x64, ~102 MB, Git LFS); rebuild with `npm run exe`
+.gitattributes           Routes release/PackAPK.exe through Git LFS
 plans/                 Work plans (first line is `Status: Incomplete` or `Status: Completed`)
-Developer Tools/       Build Commands.md: plain-English install/run/test/build/release commands (not shipped in releases)
-build/                 Release record files (publish-name.txt, publish-release.txt), listed in .gitignore
+Developer Tools/       Build Commands.md: exact copy-paste install/run/test/build/release/publish commands (not shipped)
+build.ps1              One-command release: version bump, tests (-SkipTests), npm run exe, tester zip, interactive
+                       release prompts, pending-release markers, git add; never commits or publishes
+dev.ps1                Installs locked deps if missing, runs the dev server
+builddev.cmd, buildrelease.cmd  Short wrappers for dev.ps1 and build.ps1
+build/                 Pending-release markers (publish-name.txt, publish-release.txt) and release-on-push.log; git-ignored
 ```
 
 ## Architecture
@@ -91,7 +103,8 @@ build/                 Release record files (publish-name.txt, publish-release.t
 - Previews are served from `/api/builds/:id/www/*`, which holds the exact APK web assets.
 - Build results (`buildResponse` in `server.ts`) return only relative `downloadPath`, `sourceDownloadPath`, and `previewPath`. The server listens on `127.0.0.1` only. There is no QR code or phone download link: the user downloads the APK on the PC and moves it to the phone manually (USB, cloud storage, or email).
 - Standalone exe startup (`scripts/seaBootstrap.cjs`): probes `localhost:3000-3020` (or `PORT`) for an existing PackAPK via `GET /api/builds` and just opens the browser if found. Otherwise it extracts the embedded `payload.pak` to `%LOCALAPPDATA%\PackAPK\runtime-<payload-hash>` on first run, changes cwd there, sets `NODE_ENV=production` and `PORT`, imports `server.mjs` (the bundled server), then opens the browser. `PACKAPK_NO_BROWSER=1` skips the browser.
-- Tester release packaging (`scripts/packageRelease.ps1`): trims the release name, rejects empty/`..`/control characters and `\ / : * ? " < > | ~ ^ [ ] { } @`, turns runs of spaces into hyphens, copies `release/PackAPK.exe` plus a generated `README.txt` into a temp staging folder, zips only those two files into `dist/<tag>.zip`, and checks the zip entries. It refuses to overwrite an existing zip unless `-Force` is passed.
+- Tester release packaging (`scripts/packageRelease.ps1`): trims the release name, rejects empty/`..`/control characters and `\ / : * ? " < > | ~ ^ [ ] { } @`, turns runs of spaces into hyphens, fills `tools\testerReadme.txt` (`{{NAME}}`, `{{UNDERLINE}}`, `{{VERSION}}`), copies `release/PackAPK.exe` plus the generated `README.txt` into a temp staging folder, zips only those two files into `dist/<tag>.zip`, then verifies the entries and scans for secrets (forbidden `.env`/key/credential names in the zip and in the exe's `PAPK1` payload header, key patterns in `README.txt`); a failed check deletes the zip without printing the secret. Refuses to overwrite an existing zip unless `-Force`.
+- Publish on push (`tools\release_on_push.ps1`, called by `.githooks\pre-push`): when the pushed refs include `refs/heads/main` and `build\publish-release.txt`/`publish-name.txt` exist, the hook starts a hidden waiter that polls `git ls-remote <remote> refs/heads/main` for the pushed commit (5 min), then runs `gh release create <tag> dist\<tag>.zip --title <name> --notes ...`, clears the markers, and logs to `build\release-on-push.log`. Pushes not including `main` or with no pending release exit silently. Requires `gh auth login` and `git config core.hooksPath .githooks` (only when asked).
 - The exe payload's `node_modules` is built from `RUNTIME_PACKAGES` in `scripts/buildExe.mjs` plus their dependency closure: react, react-dom, scheduler, lucide-react, @google/genai, tailwindcss, @tailwindcss/oxide, esbuild, express, jszip, multer, node-forge, pngjs. Native platform binaries (esbuild.exe, oxide .node) are included for the build host.
 
 ## Conventions
@@ -112,7 +125,7 @@ build/                 Release record files (publish-name.txt, publish-release.t
 - New shadcn component: run `npx shadcn@latest add <name>` (move `bun.lock` aside first so the CLI uses npm, then restore it).
 - Allowed Tailwind plugins: `ALLOWED_TW_PLUGINS` in `css.ts`.
 - Android shell behavior: `dex.ts` (fragile, hand-assembled bytecode) and the manifest in `builder.ts`/`axml.ts`.
-- Exe/runtime packaging: `scripts/buildExe.mjs` (package list, file filters, payload format) and `scripts/seaBootstrap.cjs` (launcher behavior, port pick, browser opening). Tester zip layout and generated README text: `scripts/packageRelease.ps1`.
+- Exe/runtime packaging: `scripts/buildExe.mjs` (package list, file filters, payload format) and `scripts/seaBootstrap.cjs` (launcher behavior, port pick, browser opening). Tester zip layout, secret scan, and README placeholders: `scripts/packageRelease.ps1`; tester README wording: `tools\testerReadme.txt`; build/release script: `build.ps1`; push publishing: `tools\release_on_push.ps1` + `.githooks\pre-push`; command docs: `Developer Tools\Build Commands.md`.
 
 ## Gotchas
 - `esbuild` and `tailwindcss` are runtime dependencies of the server (bundling happens at request time). Do not move them back to devDependencies.
@@ -121,9 +134,10 @@ build/                 Release record files (publish-name.txt, publish-release.t
 - `server.ts` serves `path.resolve('dist')` in production, so the standalone bootstrap `chdir`s to the extracted runtime folder before importing `server.mjs`.
 - The exe payload is built from the host's installed `node_modules` (host os/cpu optional deps only, `.map`/`.d.ts`/README/CHANGELOG skipped, wasm32 oxide skipped). `npm run exe` on Windows produces the Windows x64 exe.
 - `release/PackAPK.exe` is unsigned, so Windows SmartScreen may warn on first launch.
-- GitHub rejects files over 100 MB. The exe is ~102 MB, so share the ~46 MB tester zip `dist/PackApk-v1.0.0.zip` instead. `release/PackAPK.exe` is generated output; `.gitignore` ignores the `build/` release-record folder.
+- GitHub rejects git pushes of files over 100 MB. `release/PackAPK.exe` (~102 MB) is tracked with Git LFS (`.gitattributes`), so pushes work; run `git lfs install` once on a new machine. The 25 MB limit applies only to the web upload page, not git. `.gitignore` ignores the `build/` release-record folder.
 - `npm run build` and `npm run exe` clear `dist/`, including any tester zip; rerun `scripts/packageRelease.ps1` after rebuilding. The script refuses to overwrite an existing zip unless `-Force` is passed. `npm run exe` also removes `build/`, so release-record files must be written after the final build.
-- The tester zip contains only `PackAPK.exe` and a generated `README.txt`; `Developer Tools/` and project sources are never staged. Secret-scanning the raw exe can match random `AKIA...` strings in the Node runtime binary's embedded base64 data; the PAPK1 payload entries scan clean.
+- The tester zip contains only `PackAPK.exe` and a generated `README.txt`; `Developer Tools/` and project sources are never staged. Secret-scanning the raw exe can match random `AKIA...` strings in the Node runtime binary's embedded base64 data; the PAPK1 payload entries scan clean, so the secret check inspects payload entry names plus the `README.txt` text, not the raw exe bytes.
+- `build.ps1` prompts only when run interactively (no `-ReleaseName`/`-NoRelease` and stdin is not redirected) and never commits, pushes, or runs `gh` (its only git call is `git add -A` after a release). Publishing happens only through the optional pre-push hook after `git config core.hooksPath .githooks`; the waiter requires `gh` on PATH, logs to `build\release-on-push.log`, and leaves the pending markers in place if the push or `gh` fails so the next push retries.
 - On PCs without Node.js/npm, uploaded apps that import packages outside the bundled runtime set cannot install them; `deps.ts` warns/errors clearly.
 - npm cache: `os.tmpdir()/packapk-npm-cache` (override with `PACKAPK_NPM_CACHE_DIR`; keeps 30 sets). `PACKAPK_DISABLE_NPM=1` disables installs. `PACKAPK_NPM_TIMEOUT_MS` sets the install timeout.
 - Builds are stored in `os.tmpdir()/packapk-builds` (last 25). The signing key also lives there (see `signer.ts`), so deleting the temp folder changes the key and breaks in-place app updates.

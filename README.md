@@ -37,10 +37,11 @@ You only need this if you want to change PackAPK itself; the exe above needs no 
    ```
    npm install
    ```
-2. Start it:
+2. Start it (this also does step 1 for you if you skipped it):
    ```
-   npm run dev
+   .\builddev
    ```
+   On Mac or Linux, use `npm run dev`.
 3. Open <http://localhost:3000> in your browser.
 4. Follow steps 3-7 above to build an APK and move it to your phone.
 
@@ -63,7 +64,10 @@ You only need this if you want to change PackAPK itself; the exe above needs no 
 - **Mac or Linux?** The ready-made exe is for Windows 64-bit. On other systems, use the source steps above.
 
 ## For developers
+- **Exact copy-paste commands:** see [`Developer Tools/Build Commands.md`](Developer%20Tools/Build%20Commands.md).
 - `npm test` runs the build pipeline tests. `npm run lint` checks types. `npm run build` builds the UI.
 - `npm run exe` rebuilds `release/PackAPK.exe` (Windows x64). It builds the UI, bundles the server, and packs the server, UI, and runtime packages into one self-contained Node executable. The first build needs internet access once to fetch the `postject` injector tool.
-- To make a tester zip, run `powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\packageRelease.ps1" -Name "PackApk v1.0.0" -Version "1.0.0"`. It copies `release\PackAPK.exe` and a generated `README.txt` into `dist\PackApk-v1.0.0.zip`. Change the name and version for future releases.
+- One-command release: `.\buildrelease` asks whether to make a release and its name (or pass `-ReleaseName "PackApk v1.0.1"`; add `-SkipTests` to skip tests). It bumps the version in `package.json`, builds the exe, writes `dist\<name>.zip` with `PackAPK.exe` and a `README.txt`, and stages your changes in git. It never commits or pushes.
+- Manual zip (after `npm run exe`): `powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\packageRelease.ps1" -Name "PackApk v1.0.0" -Version "1.0.0"`. It refuses to overwrite an existing zip unless `-Force` is passed.
+- Publish on push (optional): run `git config core.hooksPath .githooks` once, then `git push origin main` creates the GitHub Release with `gh` for a pending build (see `Developer Tools/Build Commands.md`). `buildrelease` itself never pushes or publishes.
 - `AgentDirectory.md` has the project map.

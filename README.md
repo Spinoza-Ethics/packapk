@@ -5,6 +5,8 @@ PackAPK turns a website or web app you made (React, Vite, TypeScript, Tailwind, 
 
 Think of it like a gift-wrapping machine: you put your web app in, and it comes out wrapped as a real phone app.
 
+[![Screenshot-2026-12-26-014700.png](https://i.postimg.cc/pV9CyJ9d/Screenshot-2026-12-26-014700.png)](https://postimg.cc/grW8TRH9)
+
 ## What you need first
 - **Windows 10 or 11 (64-bit)** to use the ready-made app. Nothing else needs to be installed.
 - **Internet access while building**, so PackAPK can download any extra npm packages your app uses. Most common packages (React, Tailwind, lucide-react, Google Gen AI) are already included.

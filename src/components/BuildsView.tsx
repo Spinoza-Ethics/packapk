@@ -1,12 +1,37 @@
 import { useMemo, useState } from 'react';
-import { Download, ExternalLink, Package, Search, Trash2 } from 'lucide-react';
+import { Download, ExternalLink, Loader2, Package, Search, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatBytes, type BuildMeta } from '../types';
 
 interface BuildsViewProps {
   builds: BuildMeta[];
   loading: boolean;
   onOpenBuild: (id: string) => void;
-  onDeleteBuild: (id: string) => void;
+  onDeleteBuild: (id: string) => Promise<boolean>;
   onNewBuild: () => void;
 }
 
@@ -18,6 +43,8 @@ export function BuildsView({
   onNewBuild,
 }: BuildsViewProps) {
   const [query, setQuery] = useState('');
+  const [pendingDelete, setPendingDelete] = useState<BuildMeta | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -30,154 +57,228 @@ export function BuildsView({
     );
   }, [builds, query]);
 
+  const confirmDelete = async (e: React.MouseEvent) => {
+    e.preventDefault();
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    setDeleting(true);
+    const ok = await onDeleteBuild(target.id);
+    setDeleting(false);
+    if (ok) {
+      toast.success(`Deleted ${target.appName}`);
+      setPendingDelete(null);
+    } else {
+      toast.error(`Could not delete ${target.appName}. Please try again.`);
+    }
+  };
+
   return (
-    <div className="mx-auto w-full max-w-[1160px] px-6 py-10">
+    <main className="mx-auto w-full max-w-[1160px] px-4 py-10 sm:px-6">
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight text-white">Built APKs</h1>
-          <p className="mt-1 text-sm text-zinc-400">
-            Recent signed packages ready to download or re-open on your phone.
+          <h1 className="font-display text-3xl font-semibold tracking-tight text-foreground">
+            Built APKs
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Recent signed packages ready to download.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
           {builds.length > 0 && (
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-              <input
+            <div className="relative min-w-0 flex-1 sm:flex-none">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <Input
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search builds..."
-                className="h-10 w-56 rounded-xl border border-white/[0.08] bg-[#131316] pr-3 pl-9 text-sm text-white outline-none transition-colors placeholder:text-zinc-500 focus:border-white/30"
+                aria-label="Search builds"
+                className="h-10 w-full pr-3 pl-9 text-sm sm:w-60"
               />
             </div>
           )}
-          <button
+          <Button
             type="button"
             onClick={onNewBuild}
-            className="whitespace-nowrap shrink-0 rounded-xl bg-white px-4 py-2 text-sm font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
+            className="h-10 shrink-0 px-4 text-sm font-semibold"
           >
             New build
-          </button>
+          </Button>
         </div>
       </div>
 
       {loading ? (
-        <div className="rounded-[22px] border border-white/[0.07] bg-[#131316]">
+        <Card className="gap-0 py-0">
           {Array.from({ length: 3 }).map((_, idx) => (
             <div
               key={idx}
-              className="flex h-16 items-center gap-4 border-b border-white/[0.05] px-5 last:border-b-0"
+              className="flex h-16 items-center gap-4 border-b border-border px-5 last:border-b-0"
             >
-              <div className="h-9 w-9 animate-pulse rounded-xl bg-white/[0.06]" />
-              <div className="h-4 w-40 animate-pulse rounded bg-white/[0.06]" />
-              <div className="ml-auto h-4 w-24 animate-pulse rounded bg-white/[0.06]" />
+              <Skeleton className="h-9 w-9 shrink-0 rounded-lg" />
+              <Skeleton className="h-4 w-40" />
+              <Skeleton className="ml-auto h-4 w-24" />
             </div>
           ))}
-        </div>
+        </Card>
       ) : builds.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-[22px] border border-white/[0.07] bg-[#131316] px-6 py-16 text-center">
-          <Package className="h-8 w-8 text-zinc-500" />
-          <h2 className="mt-4 text-base font-semibold text-white">No APKs built yet</h2>
-          <p className="mt-1 max-w-sm text-sm text-zinc-400">
-            Upload a React, Vite, TypeScript, or HTML project to create your first installable Android app.
+        <Card className="items-center gap-2 px-6 py-16 text-center">
+          <Package className="h-8 w-8 text-muted-foreground" aria-hidden="true" />
+          <h2 className="mt-2 text-base font-semibold text-foreground">No APKs built yet</h2>
+          <p className="max-w-sm text-sm text-muted-foreground">
+            Upload a React, Vite, TypeScript, or HTML project to create your first installable
+            Android app.
           </p>
-          <button
+          <Button
             type="button"
             onClick={onNewBuild}
-            className="mt-5 whitespace-nowrap shrink-0 rounded-xl bg-white px-4 py-2 text-sm font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
+            className="mt-3 h-10 px-4 text-sm font-semibold"
           >
             Build your first APK
-          </button>
-        </div>
+          </Button>
+        </Card>
       ) : filtered.length === 0 ? (
-        <div className="rounded-[22px] border border-white/[0.07] bg-[#131316] px-6 py-12 text-center text-sm text-zinc-400">
-          No builds match "{query}".
-        </div>
+        <Card className="items-center gap-3 px-6 py-12 text-center text-sm text-muted-foreground">
+          <p>
+            No builds match &ldquo;{query}&rdquo;.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setQuery('')}
+            className="h-8 px-3 text-xs"
+          >
+            Clear search
+          </Button>
+        </Card>
       ) : (
-        <div className="overflow-x-auto rounded-[22px] border border-white/[0.07] bg-[#131316]">
-          <table className="w-full min-w-[720px] border-collapse text-left text-sm">
-            <thead>
-              <tr className="border-b border-white/[0.06] text-xs font-medium text-zinc-500">
-                <th className="px-5 py-3.5">Application</th>
-                <th className="px-4 py-3.5">Package ID</th>
-                <th className="px-4 py-3.5">Version</th>
-                <th className="px-4 py-3.5 text-right">Size</th>
-                <th className="px-4 py-3.5">Created</th>
-                <th className="px-5 py-3.5 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
+        <Card className="gap-0 overflow-hidden py-0">
+          <Table className="min-w-[760px] text-sm">
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead className="px-5 py-3.5 text-xs">Application</TableHead>
+                <TableHead className="px-4 py-3.5 text-xs">Package ID</TableHead>
+                <TableHead className="px-4 py-3.5 text-xs">Version</TableHead>
+                <TableHead className="px-4 py-3.5 text-right text-xs">Size</TableHead>
+                <TableHead className="px-4 py-3.5 text-xs">Created</TableHead>
+                <TableHead className="px-5 py-3.5 text-right text-xs">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {filtered.map((build) => (
-                <tr
-                  key={build.id}
-                  className="border-b border-white/[0.05] transition-colors last:border-b-0 hover:bg-white/[0.03]"
-                >
-                  <td className="px-5 py-3.5">
+                <TableRow key={build.id}>
+                  <TableCell className="px-5 py-3.5">
                     <div className="flex items-center gap-3">
                       <img
                         src={build.iconPreviewDataUrl}
                         alt=""
                         referrerPolicy="no-referrer"
-                        className="h-9 w-9 shrink-0 rounded-xl object-cover ring-1 ring-white/10"
+                        className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-border"
                       />
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-white">{build.appName}</div>
-                        <div className="truncate text-xs text-zinc-500">{build.detectedType}</div>
+                      <div className="min-w-0 max-w-[220px]">
+                        <div className="truncate font-medium text-foreground" title={build.appName}>
+                          {build.appName}
+                        </div>
+                        <div className="truncate text-xs text-muted-foreground">
+                          <Badge variant="secondary" className="h-4 px-1.5 text-[0.65rem]">
+                            {build.detectedType}
+                          </Badge>
+                        </div>
                       </div>
                     </div>
-                  </td>
-                  <td className="px-4 py-3.5 font-mono text-xs text-zinc-400">
+                  </TableCell>
+                  <TableCell className="px-4 py-3.5 font-mono text-xs text-muted-foreground">
                     {build.packageName}
-                  </td>
-                  <td className="px-4 py-3.5 font-mono text-xs text-zinc-300">
+                  </TableCell>
+                  <TableCell className="px-4 py-3.5 font-mono text-xs text-foreground/90">
                     {build.versionName} ({build.versionCode})
-                  </td>
-                  <td className="px-4 py-3.5 text-right font-mono text-xs text-zinc-200">
+                  </TableCell>
+                  <TableCell className="px-4 py-3.5 text-right font-mono text-xs text-foreground/90">
                     {formatBytes(build.sizeBytes)}
-                  </td>
-                  <td className="px-4 py-3.5 text-xs text-zinc-500 tabular-nums">
+                  </TableCell>
+                  <TableCell className="px-4 py-3.5 text-xs text-muted-foreground tabular-nums">
                     {new Date(build.createdAt).toLocaleString([], {
                       month: 'short',
                       day: 'numeric',
                       hour: '2-digit',
                       minute: '2-digit',
                     })}
-                  </td>
-                  <td className="px-5 py-3.5">
+                  </TableCell>
+                  <TableCell className="px-5 py-3.5">
                     <div className="flex items-center justify-end gap-1.5">
-                      <button
+                      <Button
                         type="button"
+                        variant="outline"
+                        size="sm"
                         onClick={() => onOpenBuild(build.id)}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-[#1c1c21] px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#27272e] hover:text-white"
+                        className="h-8 gap-1 px-2.5 text-xs"
                       >
-                        <ExternalLink className="h-3.5 w-3.5" />
+                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                         Open
-                      </button>
-                      <a
-                        href={`/api/builds/${build.id}/download`}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-white px-2.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        APK
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteBuild(build.id)}
-                        aria-label={`Delete ${build.appName}`}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-rose-500/15 hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      </Button>
+                      <Button asChild size="sm" className="h-8 gap-1 px-2.5 text-xs">
+                        <a href={`/api/builds/${build.id}/download`}>
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          APK
+                        </a>
+                      </Button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() => setPendingDelete(build)}
+                            aria-label={`Delete ${build.appName}`}
+                            className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>Delete</TooltipContent>
+                      </Tooltip>
                     </div>
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
-        </div>
+            </TableBody>
+          </Table>
+        </Card>
       )}
-    </div>
+
+      <AlertDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setPendingDelete(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {pendingDelete?.appName}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This removes {pendingDelete?.fileName} and its source download from this computer. It
+              cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={deleting}
+              onClick={confirmDelete}
+            >
+              {deleting && (
+                <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
+              )}
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </main>
   );
 }

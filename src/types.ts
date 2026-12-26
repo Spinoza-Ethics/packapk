@@ -67,8 +67,6 @@ export interface BuildResponse {
   sourceDownloadPath: string;
   previewPath: string;
   previewHtml?: string;
-  downloadUrl: string;
-  qrDataUrl: string;
 }
 
 export type AppRoute = 'builder' | 'builds' | 'guide';

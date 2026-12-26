@@ -4,8 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import multer from 'multer';
-import QRCode from 'qrcode';
-import { createServer as createViteServer } from 'vite';
 import {
   extractFilesFromUploads,
   getMimeType,
@@ -315,16 +313,6 @@ function parseRelativePaths(raw: unknown): string[] {
   return parseJsonArray(raw).map((x) => String(x));
 }
 
-function getBaseUrl(req: express.Request): string {
-  const configured = process.env.APP_URL;
-  if (configured && configured.startsWith('http')) {
-    return configured.replace(/\/+$/, '');
-  }
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
-  return `${proto}://${host}`;
-}
-
 async function readUploadedProject(req: express.Request, uploaded: Express.Multer.File[]) {
   const relativePaths = parseRelativePaths(req.body?.relativePaths);
   const lastModified = parseJsonArray(req.body?.lastModified).map((x) => Number(x) || undefined);
@@ -408,21 +396,13 @@ async function saveBuildArtifacts(buildResult: BuildResult) {
   return meta;
 }
 
-async function buildResponse(req: express.Request, meta: StoredBuildMeta) {
-  const downloadUrl = `${getBaseUrl(req)}/api/builds/${meta.id}/download`;
-  const qrDataUrl = await QRCode.toDataURL(downloadUrl, {
-    margin: 1,
-    width: 240,
-    color: { dark: '#0f172a', light: '#ffffff' },
-  });
+function buildResponse(meta: StoredBuildMeta) {
   const hasWww = fs.existsSync(path.join(BUILDS_DIR, `${meta.id}-www`, 'index.html'));
   return {
     build: meta,
     downloadPath: `/api/builds/${meta.id}/download`,
     sourceDownloadPath: `/api/builds/${meta.id}/source`,
     previewPath: hasWww ? `/api/builds/${meta.id}/www/index.html` : `/api/builds/${meta.id}/preview`,
-    downloadUrl,
-    qrDataUrl,
   };
 }
 
@@ -527,7 +507,7 @@ app.post(
 
       progress('package', 'Saving build');
       const meta = await saveBuildArtifacts(buildResult);
-      const payload = await buildResponse(req, meta);
+      const payload = buildResponse(meta);
       if (wantsStream) {
         send({ type: 'result', ...payload });
         res.end();
@@ -557,7 +537,7 @@ app.get('/api/builds', (_req, res) => {
   res.json({ builds: list });
 });
 
-app.get('/api/builds/:id', async (req, res) => {
+app.get('/api/builds/:id', (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) {
     res.status(400).json({ error: 'Invalid build ID.' });
@@ -568,7 +548,7 @@ app.get('/api/builds/:id', async (req, res) => {
     res.status(404).json({ error: 'Build not found.' });
     return;
   }
-  res.json(await buildResponse(req, meta));
+  res.json(buildResponse(meta));
 });
 
 // Live preview: serves the exact web assets that went into the APK
@@ -683,6 +663,7 @@ async function start() {
       res.sendFile(path.resolve('dist/index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -690,7 +671,7 @@ async function start() {
     app.use(vite.middlewares);
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`PackAPK server running. Open http://localhost:${PORT} in your browser.`);
   });
   // Builds with npm installs can take minutes; Node's default 5-minute request timeout would cut them off.

@@ -9,14 +9,28 @@
     <meta property="og:description" content="Turn any React, Vite, TypeScript, or HTML web app into a signed, installable Android APK directly in your browser." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-    <script type="module" crossorigin src="/assets/index-JjksKhVI.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-Hb4RaCdi.css">
+    <script>
+      (function () {
+        var theme = "light";
+        try {
+          var saved = localStorage.getItem("packapk-theme");
+          if (saved === "light" || saved === "dark") {
+            theme = saved;
+          } else if (window.matchMedia("(prefers-color-scheme: dark)").matches) {
+            theme = "dark";
+          }
+        } catch (e) {
+          if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+            theme = "dark";
+          }
+        }
+        document.documentElement.classList.toggle("dark", theme === "dark");
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-GenU2gSI.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-nSamSNcK.css">
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"></div>
   </body>
 </html>
-

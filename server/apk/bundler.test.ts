@@ -195,7 +195,7 @@ describe('builds', () => {
   test('Vite React TS template with tsconfig paths, public assets, tailwind v4, and npm deps', async () => {
     installs.length = 0;
     const { index, paths, result } = await build({
-      'package.json': JSON.stringify({ name: 'vite-project', dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0', clsx: '^2.1.0', zustand: '^5.0.0' }, devDependencies: { vite: '^6', tailwindcss: '^4', typescript: '^5' } }),
+      'package.json': JSON.stringify({ name: 'vite-project', dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0', classnames: '^2.1.0', zustand: '^5.0.0' }, devDependencies: { vite: '^6', tailwindcss: '^4', typescript: '^5' } }),
       'index.html': VITE_INDEX,
       'tsconfig.json': `{ "files": [], "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.node.json" }] }`,
       'tsconfig.app.json': `{ "compilerOptions": { "jsx": "react-jsx", /* comment */ "baseUrl": ".", "paths": { "@ui/*": ["./src/components/*"] }, }, "include": ["src"] }`,
@@ -203,15 +203,15 @@ describe('builds', () => {
       'public/vite.svg': '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
       'src/main.tsx': MAIN_TSX,
       'src/index.css': '@import "tailwindcss";\n.custom { color: red; }',
-      'src/App.tsx': `import clsx from 'clsx';\nimport { create } from 'zustand';\nimport Button from '@ui/Button';\nimport viteLogo from '/vite.svg';\nconst useStore = create();\nexport default function App() { return <div className={clsx('bg-red-500 p-4')} title={String(useStore)}><img src={viteLogo} /><Button /></div>; }`,
+      'src/App.tsx': `import classnames from 'classnames';\nimport { create } from 'zustand';\nimport Button from '@ui/Button';\nimport viteLogo from '/vite.svg';\nconst useStore = create();\nexport default function App() { return <div className={classnames('bg-red-500 p-4')} title={String(useStore)}><img src={viteLogo} /><Button /></div>; }`,
       'src/components/Button.tsx': `export default function Button() { return <button className="rounded-xl text-white">Go</button>; }`,
     });
-    assert.deepEqual(installs[0]?.sort(), ['clsx', 'zustand']);
+    assert.deepEqual(installs[0]?.sort(), ['classnames', 'zustand']);
     assert.ok(!/type="module"/.test(index), 'module entry removed');
     assert.match(index, /\.bg-red-500/);
     assert.match(index, /\.rounded-xl/);
     assert.match(index, /\.custom/);
-    assert.match(index, /stub:clsx/);
+    assert.match(index, /stub:classnames/);
     assert.ok(paths.includes('vite.svg'));
     assert.match(index, /href="\.\/vite\.svg"/);
     assert.equal(result.bundleWarnings.filter((w) => /fail/i.test(w)).length, 0);
